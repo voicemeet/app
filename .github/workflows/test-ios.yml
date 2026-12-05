@@ -51,7 +51,7 @@ jobs:
 
   ipa:
     name: Create ipa
-    runs-on: macos-26
+    runs-on: xcode-27
     needs:
       - get-flutter-version
     steps:
