@@ -1,5 +1,5 @@
 name: Release desktop
-run-name: "Release desktop ${{ inputs.ref || github.ref_name }} ${{ inputs.mas_upload == true && '上传到 App Store Connect' || '不上传到 App Store Connect' }}, ${{ inputs.MS_STORE == true && 'MSIX 商店包' || 'MSIX 开发包' }}, ${{ inputs.MAC_STORE == true && 'mas' || 'mas-dev' }}"
+run-name: "Release desktop ${{ inputs.ref || github.ref_name }} ${{ inputs.mas_upload == true && '上传到 App Store Connect' || '不上传到 App Store Connect' }}, ${{ inputs.IS_STORE == true && 'MSIX 商店包' || 'MSIX 开发包' }}, ${{ inputs.IS_STORE == true && 'mas' || 'mas-dev' }}"
 
 on:
   workflow_dispatch:
@@ -13,12 +13,8 @@ on:
         description: "构建完成后上传到 App Store Connect（需要 MAS_* secrets）"
         type: boolean
         default: false
-      MS_STORE:
-        description: "MSIX 作为商店包构建（不签名，认证后由微软重签）；取消勾选则签名，供侧载测试"
-        type: boolean
-        default: true
-      MAC_STORE:
-        description: "mas 作为 Mac App Store 商店包构建（出 .pkg）；取消勾选则打 mas-dev（开发验证，只出 .app）"
+      IS_STORE:
+        description: "1、MSIX 作为商店包构建（不签名，认证后由微软重签）；取消勾选则签名，供侧载测试。2、mas 作为 Mac App Store 商店包构建（出 .pkg）；取消勾选则打 mas-dev（开发验证，只出 .app）"
         type: boolean
         default: true
 
@@ -50,10 +46,9 @@ permissions:
 #   MAS_INSTALLER_CSC_LINK          3rd Party Mac Developer Installer .p12 的 base64（签 pkg）
 #   MAS_INSTALLER_CSC_KEY_PASSWORD  .p12 密码
 #   MAS_PROVISIONING_PROFILE        Mac App Store 的 .provisionprofile 的 base64（可带换行）
-#   （上传复用 APPLE_API_KEY_* 那套凭据；仓库 Variable MAS_AUTO_UPLOAD=true 可让
-#     tag 推送时也自动上传，否则只在手动触发并勾选 mas_upload 时上传）
+#   （上传复用 APPLE_API_KEY_* 那套凭据；仅在手动触发并勾选 mas_upload 时上传）
 #
-# macOS · mas-dev（手动触发时取消勾选 MAC_STORE 即走这套，只出 .app 供本地验证沙箱）
+# macOS · mas-dev（手动触发时取消勾选 IS_STORE 即走这套，只出 .app 供本地验证沙箱）
 #   MAS_CSC_LINK_DEV                Apple Development 证书 .p12 的 base64（签 app）
 #   MAS_CSC_KEY_PASSWORD_DEV        .p12 密码
 #   MAS_PROVISIONING_PROFILE_DEV    Development 分区 Mac App Development 类型 .provisionprofile 的 base64
@@ -114,11 +109,22 @@ env:
   #   DMG_EULA  dmg：挂载时先弹出多语言 SLA（dmg 那格经 eb-config 读取）
   PKG_EULA: ${{ vars.PKG_EULA || '1' }}
   DMG_EULA: ${{ vars.DMG_EULA || '1' }}
+  # 运行时配置：构建时由 electron.vite.config.ts 注入主进程
+  # （api.baseUrl / im.sdkAppId 留空时由 AppConfig 值兜底，其余留空即空值）
+  VOICEMEET_API_BASE_URL: ${{ secrets.VOICEMEET_API_BASE_URL }}
+  VOICEMEET_SOCKET_HOST: ${{ secrets.VOICEMEET_SOCKET_HOST }}
+  VOICEMEET_DX_APP_ID: ${{ secrets.VOICEMEET_DX_APP_ID }}
+  VOICEMEET_IM_APP_ID: ${{ secrets.VOICEMEET_IM_APP_ID }}
+  VOICEMEET_ZEGO_APP_ID: ${{ secrets.VOICEMEET_ZEGO_APP_ID }}
+  VOICEMEET_ZEGO_APP_SIGN: ${{ secrets.VOICEMEET_ZEGO_APP_SIGN }}
+  VOICEMEET_SENTRY_DSN: ${{ secrets.VOICEMEET_SENTRY_DSN }}
+  # Sentry 环境名按 IS_STORE 选：勾上（商店/生产）取 PROD secret，取消取 STG secret
+  VOICEMEET_SENTRY_ENVIRONMENT: ${{ inputs.IS_STORE && secrets.VOICEMEET_SENTRY_PROD_ENVIRONMENT || secrets.VOICEMEET_SENTRY_STG_ENVIRONMENT }}
   LXD_GROUP: lxd
 
 # ──────────────────────────────────────────────────────────────────
 # 组织方式：一个 job = 一个架构 × 一种格式
-#   macOS    : {arm64, x64, universal} × {dmg, pkg, zip}  + mas | mas-dev（App Store，universal 单独一格，由 MAC_STORE 二选一）
+#   macOS    : {arm64, x64, universal} × {dmg, pkg, zip}  + mas | mas-dev（App Store，universal 单独一格，由 IS_STORE 二选一）
 #   Windows  : {x64, arm64} × {nsis, portable, msi, inno, msix}
 #   Linux    : {x64, arm64} × {AppImage, deb, rpm, flatpak, snap}
 #
@@ -208,7 +214,7 @@ jobs:
 
       - name: Publish a release
         run: |
-          if [[ "$MS_STORE" == "true" && "$MAC_STORE" == "true" ]]; then
+          if [[ "$IS_STORE" == "true" ]]; then
             gh release edit "$TAG" --latest --draft=false --tag "$TAG" --target "$SHA"
           else
             gh release edit "$TAG" --prerelease --draft=false --tag "$TAG" --target "$SHA"
@@ -217,8 +223,7 @@ jobs:
           SHA: ${{ needs.create-release.outputs.sha }}
           TAG: ${{ needs.create-release.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
-          MS_STORE: ${{ inputs.MS_STORE }}
-          MAC_STORE: ${{ inputs.MAC_STORE }}
+          IS_STORE: ${{ inputs.IS_STORE }}
         working-directory: ${{ env.main-path }}
 
   # ────────────────────────────────────────────────────────────────
@@ -239,14 +244,14 @@ jobs:
       matrix:
         # mas / mas-dev = Mac App Store 包（沙箱 + App Store 签名），与 pkg
         # （Developer ID 下载版）是两条独立链路，各自一种格式，互不影响失败。
-        # 这两者互斥（同一轮只会出其中一种），所以 format 轴直接由 MAC_STORE 决定：
-        #   勾选 MAC_STORE（默认）= mas     → 商店包，出 .pkg
+        # 这两者互斥（同一轮只会出其中一种），所以 format 轴直接由 IS_STORE 决定：
+        #   勾选 IS_STORE（默认）= mas     → 商店包，出 .pkg
         #   取消勾选           = mas-dev → 开发验证，只出 .app
-        # push 触发时 inputs 为空，按 mas 处理（商店包是发布链路）
+        # IS_STORE 默认 true，即不改输入直接触发时出 mas（商店包是发布链路）
         # dmg/pkg/zip 出 arm64/x64/universal 三种架构；mas* 保持 universal：
         # App Store Connect 上传只收一个包，per-arch 没有意义
         # 表达式必须加引号：flow 序列里的 `${{` 会被 YAML 当成 flow mapping 起始符
-        format: [dmg, pkg, zip, "${{ inputs.MAC_STORE == false && 'mas-dev' || 'mas' }}"]
+        format: [dmg, pkg, zip, "${{ inputs.IS_STORE == false && 'mas-dev' || 'mas' }}"]
         arch: [arm64, x64, universal]
         exclude:
           - format: mas
@@ -285,9 +290,10 @@ jobs:
       #   MAS_IDENTITY_DEV  → mas-dev （Apple Development）
       MAS_IDENTITY: ${{ vars.MAS_IDENTITY }}
       MAS_IDENTITY_DEV: ${{ secrets.MAS_IDENTITY_DEV }}
-      # 脚本 mas-build.mjs 也读 MAC_STORE 判断目标。它与 format 轴同源于同一次输入，
-      # 两者互为兜底、不会打架；push 触发时为空串，脚本按默认 true（商店包）处理
-      MAC_STORE: ${{ inputs.MAC_STORE }}
+      # 脚本 mas-build.mjs 读的是环境变量 MAC_STORE（变量名沿用脚本约定），
+      # 值取自统一的 IS_STORE 输入，与 format 轴同源；两者互为兜底、不会打架。
+      # 本地脚本直跑、未设该变量时，脚本按默认 true（商店包）处理
+      MAC_STORE: ${{ inputs.IS_STORE }}
     steps:
       # ── 工作空间：两个仓库分别 checkout 到子目录 ─────────────────
       # main/    = 本仓库（工作流定义就在这里）
@@ -511,10 +517,9 @@ jobs:
         run: node scripts/mac/upload-mas.mjs --check-only
         working-directory: ${{ env.source-path }}
 
-      # 上传 App Store Connect：默认只在手动触发并勾选 mas_upload 时执行；
-      # 仓库 Variable MAS_AUTO_UPLOAD=true 时，tag 推送也会自动上传
+      # 上传 App Store Connect：仅在手动触发并勾选 mas_upload 时执行
       - name: Upload to App Store Connect
-        if: matrix.format == 'mas' && env.MAS_CSC_LINK != '' && (inputs.mas_upload == true || (github.event_name == 'push' && vars.MAS_AUTO_UPLOAD == 'true'))
+        if: matrix.format == 'mas' && env.MAS_CSC_LINK != '' && inputs.mas_upload == true
         run: node scripts/mac/upload-mas.mjs
         working-directory: ${{ env.source-path }}
 
@@ -650,15 +655,16 @@ jobs:
       CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
       WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
       WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
-      MSIX_PUBLISHER: ${{ inputs.MS_STORE && secrets.MSIX_PUBLISHER || secrets.MSIX_PUBLISHER_DEV }}
+      MSIX_PUBLISHER: ${{ inputs.IS_STORE && secrets.MSIX_PUBLISHER || secrets.MSIX_PUBLISHER_DEV }}
       # 清单 Identity/@Name；未配置时脚本回退到 com.voicemeet.voicemeet
       MSIX_IDENTITY_NAME: ${{ secrets.MSIX_IDENTITY_NAME }}
       # 清单 PublisherDisplayName（商店里显示的发布者）；必填，缺失时 make-msix 直接失败
       MSIX_PUBLISHER_DISPLAY_NAME: ${{ secrets.MSIX_PUBLISHER_DISPLAY_NAME }}
-      # 商店包开关：true（默认，也是 tag 推送时的取值）= msix 不签名，认证后由微软重签；
+      # 商店包开关：true（默认）= msix 不签名，认证后由微软重签；
       # false = 出签名 msix，用于侧载 / 内部测试（此时 Publisher 必须与证书 Subject 一致）。
-      # push 触发时 inputs 为空串，脚本按默认 true 处理。
-      MS_STORE: ${{ inputs.MS_STORE }}
+      # 环境变量名沿用脚本约定的 MS_STORE，值取自统一输入 IS_STORE。
+      # 本地脚本直跑、未设该变量时，脚本按默认 true（商店包）处理。
+      MS_STORE: ${{ inputs.IS_STORE }}
     steps:
       # ── 工作空间：两个仓库分别 checkout 到子目录 ─────────────────
       # main/    = 本仓库（工作流定义就在这里）
@@ -768,7 +774,8 @@ jobs:
 
       # ── MSIX：需要 unpacked 目录当包内容，先 --dir 再打包 ────────
       # makeappx 由脚本自己在 Windows Kits 里找（arm64 镜像的 SDK bin 不在 PATH）
-      # 是否签名由 job 级 MS_STORE 决定：true（默认）= 商店包，不签名；false = 侧载签名包
+      # 是否签名由 IS_STORE 输入（映射为 job 级 env MS_STORE）决定：
+      # true（默认）= 商店包，不签名；false = 侧载签名包
       - name: Prepare unpacked (msix)
         if: matrix.format == 'msix'
         env: *sign_env
@@ -783,7 +790,7 @@ jobs:
 
       # Authenticode 校验：文件是否真的签了、签名后有没有被改动。
       # 只有证书真的可用时才升格为强制校验，否则未签名构建会整格红掉。
-      # 商店模式（MS_STORE=true）的 msix 按设计不签名，脚本会主动跳过它而不是判失败。
+      # 商店模式（IS_STORE=true，脚本侧为 MS_STORE=true）的 msix 按设计不签名，脚本会主动跳过它而不是判失败。
       # 注意这里不要求「证书链受信」：自签名证书签出来的包，signtool verify /pa
       # 必然报 0x800B0109（根不在受信任存储），那是证书性质而不是签名失败。
       # 需要连链信任一起卡时，把下面的 --require 换成 --require-trust。
