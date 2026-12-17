@@ -784,6 +784,8 @@ jobs:
 
       - name: Package msix
         if: matrix.format == 'msix'
+        # 明确使用 Runner 自带的 PowerShell 7.x（pwsh），支持 Get-PfxCertificate -Password
+        shell: pwsh
         env: *sign_env
         run: node scripts/win/make-msix.mjs --dir dist/${{ matrix.unpacked }} --arch ${{ matrix.arch }}
         working-directory: ${{ env.source-path }}

@@ -3,6 +3,7 @@
 *.ipr
 *.iws
 .idea/
+.DS_Store
 
 # Visual Studio Code related
 .classpath
