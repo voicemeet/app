@@ -447,13 +447,11 @@ jobs:
       - name: Package ${{ matrix.format }} (${{ matrix.arch }})
         if: matrix.format != 'mas' && matrix.format != 'mas-dev'
         run: |
-          # dmg 走 eb-config，才能让 DMG_EULA 控制是否带多语言 SLA；
-          # 其余格式的配置无需装配器，保持直调 electron-builder。
-          CONFIG_ARGS=""
-          if [ "${{ matrix.format }}" = "dmg" ]; then
-            CONFIG_ARGS="-c scripts/common/eb-config.js"
-          fi
-          npx electron-builder --mac ${{ matrix.format }} --${{ matrix.arch }} --publish never $CONFIG_ARGS
+          # 本步骤只处理 dmg / pkg / zip（mas / mas-dev 走下面的 mas-build.mjs 专用步骤）。
+          # 三者统一走 eb-config：构建号（CFBundleVersion）从 GITHUB_RUN_NUMBER 注入，
+          # dmg 另外由它装配多语言 SLA（DMG_EULA）。
+          # mas / mas-dev 的构建号由 mas-build.mjs 自行注入，不经过这里。
+          npx electron-builder --mac ${{ matrix.format }} --${{ matrix.arch }} --publish never -c scripts/common/eb-config.js
         working-directory: ${{ env.source-path }}
 
       # App Store 包：由脚本注入 profile 路径 + 校验 profile 与 appId/证书类型是否匹配
