@@ -315,7 +315,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           # 工作空间下 package-lock.json 不在仓库根，必须显式指到 desktop/
           cache-dependency-path: ${{ env.source-path }}/package-lock.json
@@ -684,7 +684,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           # 工作空间下 package-lock.json 不在仓库根，必须显式指到 desktop/
           cache-dependency-path: ${{ env.source-path }}/package-lock.json
@@ -882,7 +882,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           # 工作空间下 package-lock.json 不在仓库根，必须显式指到 desktop/
           cache-dependency-path: ${{ env.source-path }}/package-lock.json
