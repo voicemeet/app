@@ -1,4 +1,4 @@
-name: Release
+name: Release app
 on:
   # Enable manual run
   workflow_dispatch:
@@ -43,7 +43,7 @@ jobs:
       version_short: ${{ steps.version_step.outputs.version_short }}
       build_number: ${{ steps.version_step.outputs.build_number }}
       release: ${{ steps.version_step.outputs.release }}
-      tag_name: ${{ steps.version_step.outputs.tag_name }}
+      tag: ${{ steps.version_step.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -112,8 +112,10 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "version_short=$VERSION_SHORT" >> $GITHUB_OUTPUT
           echo "build_number=$BUILD_NUMBER" >> $GITHUB_OUTPUT
+          
           echo "release=$VERSION_SHORT.$BUILD_NUMBER$SUFFIX" >> $GITHUB_OUTPUT
-          echo "tag_name=v$VERSION_SHORT.$BUILD_NUMBER$SUFFIX" >> $GITHUB_OUTPUT
+          echo "tag=v$VERSION_SHORT.$BUILD_NUMBER$SUFFIX" >> $GITHUB_OUTPUT
+          echo "tag_name=App v$VERSION_SHORT.$BUILD_NUMBER$SUFFIX" >> $GITHUB_OUTPUT
         env:
           ENV: ${{ inputs.env }}
           IS_LATEST: ${{ inputs.latest }}
@@ -123,9 +125,10 @@ jobs:
       - name: Create a release
         run: |
           RELEASE_NOTES="Release created by [releases](https://github.com/${{ github.repository }}) workflow run [#${{ github.run_number }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }})<br/><br/>Based on [voicemeet](https://github.com/${{ env.repository }}/commit/${{ steps.sha_source_step.outputs.sha_source }})<br/><br/>Please refer to [CHANGELOG.md](https://github.com/${{ env.repository }}/blob/main/CHANGELOG.md) for details."
-          gh release create "$TAG_NAME" --draft --latest=false --prerelease=false --target "$SHA" --title "$TAG_NAME" --notes "$RELEASE_NOTES"
+          gh release create "$TAG" --draft --latest=false --prerelease=false --target "$SHA" --title "$TAG_NAME" --notes "$RELEASE_NOTES"
         env:
           SHA: ${{ steps.sha_step.outputs.sha }}
+          TAG: ${{ steps.version_step.outputs.tag }}
           TAG_NAME: ${{ steps.version_step.outputs.tag_name }}
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ env.main-path }}
@@ -147,15 +150,15 @@ jobs:
       - name: Publish a release
         run: |
           if [[ "$ENV" == "production" && "$IS_LATEST" == "true" ]]; then
-            gh release edit "$TAG_NAME" --latest --draft=false --tag "$TAG_NAME" --target "$SHA"
+            gh release edit "$TAG" --latest --draft=false --tag "$TAG" --target "$SHA"
           else
-            gh release edit "$TAG_NAME" --prerelease --draft=false --tag "$TAG_NAME" --target "$SHA"
+            gh release edit "$TAG" --prerelease --draft=false --tag "$TAG" --target "$SHA"
           fi
         env:
           ENV: ${{ inputs.env }}
           IS_LATEST: ${{ inputs.latest }}
           SHA: ${{ needs.create-release.outputs.sha }}
-          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
+          TAG: ${{ needs.create-release.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ env.main-path }}
 
@@ -254,7 +257,7 @@ jobs:
           region: ${{ vars.OSS_REGION }}
           bucket: ${{ secrets.OSS_RELEASE_BUCKET }}
           source-dir: ./${{ env.main-path }}/apk
-          destination-dir: ./${{ needs.create-release.outputs.tag_name }}/
+          destination-dir: ./${{ needs.create-release.outputs.tag }}/
 
       - name: Upload symbols
         uses: ./main/.github/actions/oss-upload
@@ -265,7 +268,7 @@ jobs:
           region: ${{ vars.OSS_REGION }}
           bucket: ${{ secrets.OSS_SYMBOLS_BUCKET }}
           source-dir: ./${{ env.source-path }}/symbols-directory-apk
-          destination-dir: ./${{ needs.create-release.outputs.tag_name }}/apk
+          destination-dir: ./${{ needs.create-release.outputs.tag }}/apk
 
       - name: Clean up
         if: ${{ always() }}
@@ -375,7 +378,7 @@ jobs:
           region: ${{ vars.OSS_REGION }}
           bucket: ${{ secrets.OSS_RELEASE_BUCKET }}
           source-dir: ./${{ env.main-path }}/appbundle
-          destination-dir: ./${{ needs.create-release.outputs.tag_name }}/
+          destination-dir: ./${{ needs.create-release.outputs.tag }}/
 
       - name: Upload symbols
         uses: ./main/.github/actions/oss-upload
@@ -386,7 +389,7 @@ jobs:
           region: ${{ vars.OSS_REGION }}
           bucket: ${{ secrets.OSS_SYMBOLS_BUCKET }}
           source-dir: ./${{ env.source-path }}/symbols-directory-appbundle
-          destination-dir: ./${{ needs.create-release.outputs.tag_name }}/appbundle
+          destination-dir: ./${{ needs.create-release.outputs.tag }}/appbundle
 
       - name: Clean up
         if: ${{ always() }}
@@ -513,7 +516,7 @@ jobs:
           region: ${{ vars.OSS_REGION }}
           bucket: ${{ secrets.OSS_RELEASE_BUCKET }}
           source-dir: ./${{ env.main-path }}/ipa
-          destination-dir: ./${{ needs.create-release.outputs.tag_name }}/
+          destination-dir: ./${{ needs.create-release.outputs.tag }}/
 
       - name: Upload symbols
         uses: ./main/.github/actions/oss-upload
@@ -524,7 +527,7 @@ jobs:
           region: ${{ vars.OSS_REGION }}
           bucket: ${{ secrets.OSS_SYMBOLS_BUCKET }}
           source-dir: ./${{ env.source-path }}/symbols-directory-ipa
-          destination-dir: ./${{ needs.create-release.outputs.tag_name }}/ipa
+          destination-dir: ./${{ needs.create-release.outputs.tag }}/ipa
 
       - name: Clean up
         if: ${{ always() }}
