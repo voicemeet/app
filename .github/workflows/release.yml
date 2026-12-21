@@ -1,4 +1,6 @@
 name: Release app
+run-name: "Release app 分支: ${{ inputs.ref || github.ref_name }}, 环境为: ${{ inputs.env }}, ${{ inputs.latest == true && 'prerelease' || 'latest' }}"
+
 on:
   # Enable manual run
   workflow_dispatch:
@@ -100,22 +102,13 @@ jobs:
           BUILD_NUMBER=$RUN_NUMBER
           echo "BUILD_NUMBER: $BUILD_NUMBER."
 
-          if [ "$ENV" == "staging" ]; then
-            SUFFIX=".pre"
-          elif [[ "$ENV" == "production" && "$IS_LATEST" == "false" ]]; then
-            SUFFIX=".rc"
-          else
-            SUFFIX=""
-          fi
-          echo "SUFFIX: $SUFFIX"
-
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "version_short=$VERSION_SHORT" >> $GITHUB_OUTPUT
           echo "build_number=$BUILD_NUMBER" >> $GITHUB_OUTPUT
           
-          echo "release=$VERSION_SHORT.$BUILD_NUMBER$SUFFIX" >> $GITHUB_OUTPUT
-          echo "tag=v$VERSION_SHORT.$BUILD_NUMBER$SUFFIX" >> $GITHUB_OUTPUT
-          echo "tag_name=App v$VERSION_SHORT.$BUILD_NUMBER$SUFFIX" >> $GITHUB_OUTPUT
+          echo "release=$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
+          echo "tag=v$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
+          echo "tag_name=App v$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
         env:
           ENV: ${{ inputs.env }}
           IS_LATEST: ${{ inputs.latest }}
