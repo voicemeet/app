@@ -1,0 +1,223 @@
+name: Release server
+run-name: "Release server 分支: ${{ inputs.ref || github.ref_name }}, 环境为: ${{ inputs.env }}, ${{ inputs.latest == false && 'prerelease' || 'latest' }}"
+
+# ──────────────────────────────────────────────────────────────────
+# 后端打包：源码仓库 voicemeet/voicemeet-server 是 JDK 25 + Spring Boot 4 +
+# Maven 多模块项目，构建产物是单体可执行 Jar（yudao-server/target/yudao-server.jar），
+# 与 app 的 Flutter APK / desktop 的 Electron 安装包完全不同。
+#
+# 工作空间：两个仓库各 checkout 到一个子目录
+#   main/    = 本仓库（voicemeet/app），只用到 .github/workflows 与 actions/oss-upload
+#   server/  = voicemeet/voicemeet-server，实际打包的后端源码（pom.xml / yudao-server）
+#
+# 版本与构建号：
+#   版本号来自后端根 pom.xml 的 <revision>（如 2026.11-jdk25-SNAPSHOT，去掉 -SNAPSHOT），
+#   JDK 版本来自同一 pom.xml 的 <java.version>（与后端 maven.yml 保持一致，随分支自动变化）。
+#   构建号取 github.run_number，序号自增；tag = server-v<版本>.<构建号>。
+#
+# 产物分发：构建出的 Jar 按版本命名后直接传阿里云 OSS 的 <tag>/ 目录，
+#   同一轮 Re-run 序号不变、就地覆盖。GitHub Release 仅作版本记录（draft → prerelease/latest）。
+#
+# 运行时配置（application-{profile}.yaml：数据库 / Redis 等）不打入 Jar，
+#   由部署时通过 --spring.profiles.active 或外部配置文件提供。
+# ──────────────────────────────────────────────────────────────────
+
+on:
+  # Enable manual run
+  workflow_dispatch:
+    inputs:
+      ref:
+        type: string
+        description: "The branch, tag or SHA to checkout. (default to main)"
+        default: "main"
+        required: false
+      env:
+        type: choice
+        description: "Which environment are you using?"
+        required: true
+        default: "staging"
+        options:
+          - staging
+          - production
+      latest:
+        type: boolean
+        description: "Whether to create the latest version? (default to false)"
+        default: false
+        required: false
+
+# Declare default permissions as readonly.
+permissions:
+  contents: write
+
+env:
+  repository: "voicemeet/voicemeet-server"
+  main-path: "main"
+  source-path: "server"
+
+jobs:
+  create-release:
+    name: Create release
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.sha_step.outputs.sha }}
+      version: ${{ steps.version_step.outputs.version }}
+      version_short: ${{ steps.version_step.outputs.version_short }}
+      build_number: ${{ steps.version_step.outputs.build_number }}
+      jdk_version: ${{ steps.version_step.outputs.jdk_version }}
+      release: ${{ steps.version_step.outputs.release }}
+      tag: ${{ steps.version_step.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: ${{ env.main-path }}
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: ${{ env.repository }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.VM_RELEASE_TOKEN }}
+          path: ${{ env.source-path }}
+
+      - name: Set sha
+        id: sha_step
+        run: |
+          SHA=$(git rev-parse HEAD)
+          echo "SHA: $SHA."
+
+          echo "sha=$SHA" >> $GITHUB_OUTPUT
+        working-directory: ${{ env.main-path }}
+
+      - name: Set sha from source
+        id: sha_source_step
+        run: |
+          sha_source=$(git rev-parse HEAD)
+          echo "sha_source: $sha_source."
+
+          echo "sha_source=$sha_source" >> $GITHUB_OUTPUT
+        working-directory: ${{ env.source-path }}
+
+      - name: Set version
+        id: version_step
+        # 版本/JDK 均取自后端根 pom.xml，缺失或非法时直接失败，避免静默打出错误 tag
+        run: |
+          python3 -I - <<'EOF' >> "$GITHUB_OUTPUT"
+          import os
+          import xml.etree.ElementTree as ET
+
+          ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+          root = ET.parse('pom.xml').getroot()
+
+          revision = (root.findtext('m:properties/m:revision', namespaces=ns) or '').strip()
+          if not revision:
+              raise SystemExit('根 pom.xml 的 properties/revision 缺失')
+
+          java_version = (root.findtext('m:properties/m:java.version', namespaces=ns) or '').strip().removeprefix('1.')
+          if not java_version.isdigit():
+              raise SystemExit(f'根 pom.xml 的 properties/java.version 缺失或无效: {java_version!r}')
+
+          version_short = revision.removesuffix('-SNAPSHOT')
+          build_number = os.environ['RUN_NUMBER']
+
+          print(f'version={revision}')
+          print(f'version_short={version_short}')
+          print(f'build_number={build_number}')
+          print(f'jdk_version={java_version}')
+          print(f'release={version_short}.{build_number}')
+          print(f'tag=server-v{version_short}.{build_number}')
+          print(f'tag_name=Server v{version_short}.{build_number}')
+          EOF
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        working-directory: ${{ env.source-path }}
+
+      - name: Create a release
+        run: |
+          RELEASE_NOTES="Release created by [releases](https://github.com/${{ github.repository }}) workflow run [#${{ github.run_number }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }})<br/><br/>Based on [voicemeet server](https://github.com/${{ env.repository }}/commit/${{ steps.sha_source_step.outputs.sha_source }})<br/><br/>Please refer to [CHANGELOG.md](https://github.com/${{ env.repository }}/blob/main/CHANGELOG.md) for details."
+          gh release create "$TAG" --draft --latest=false --prerelease=false --target "$SHA" --title "$TAG_NAME" --notes "$RELEASE_NOTES"
+        env:
+          SHA: ${{ steps.sha_step.outputs.sha }}
+          TAG: ${{ steps.version_step.outputs.tag }}
+          TAG_NAME: ${{ steps.version_step.outputs.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ env.main-path }}
+
+  publish:
+    name: Publish
+    runs-on: ubuntu-24.04
+    needs:
+      - create-release
+      - server
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: ${{ env.main-path }}
+
+      - name: Publish a release
+        run: |
+          if [[ "$ENV" == "production" && "$IS_LATEST" == "true" ]]; then
+            gh release edit "$TAG" --latest --draft=false --tag "$TAG" --target "$SHA"
+          else
+            gh release edit "$TAG" --prerelease --draft=false --tag "$TAG" --target "$SHA"
+          fi
+        env:
+          ENV: ${{ inputs.env }}
+          IS_LATEST: ${{ inputs.latest }}
+          SHA: ${{ needs.create-release.outputs.sha }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ env.main-path }}
+
+  server:
+    name: Create server jar
+    runs-on: ubuntu-24.04
+    needs:
+      - create-release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: ${{ env.main-path }}
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: ${{ env.repository }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.VM_RELEASE_TOKEN }}
+          path: ${{ env.source-path }}
+
+      # JDK 版本随后端分支的 pom.xml 变化（当前为 25），与后端 maven.yml 读法一致
+      - name: Set up JDK ${{ needs.create-release.outputs.jdk_version }}
+        uses: actions/setup-java@v6
+        with:
+          java-version: ${{ needs.create-release.outputs.jdk_version }}
+          distribution: "temurin"
+          cache: maven
+          cache-dependency-path: ${{ env.source-path }}/**/pom.xml
+
+      - name: Build with Maven
+        run: mvn -B clean package -pl yudao-server -am -Dmaven.test.skip=true
+        working-directory: ${{ env.source-path }}
+
+      - name: Copy jar for release
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/${{ env.main-path }}/server"
+          cp yudao-server/target/yudao-server.jar "$GITHUB_WORKSPACE/${{ env.main-path }}/server/yudao-server-$RELEASE.jar"
+          ls -lh "$GITHUB_WORKSPACE/${{ env.main-path }}/server/"
+        working-directory: ${{ env.source-path }}
+        env:
+          RELEASE: ${{ needs.create-release.outputs.release }}
+
+      - name: Upload assets
+        uses: ./main/.github/actions/oss-upload
+        with:
+          access-key-id: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          access-key-secret: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          endpoint: ${{ vars.OSS_ENDPOINT }}
+          region: ${{ vars.OSS_REGION }}
+          bucket: ${{ secrets.OSS_SERVER_BUCKET }}
+          source-dir: ./${{ env.main-path }}/server/
+          destination-dir: ./${{ needs.create-release.outputs.release }}/
