@@ -1,30 +1,27 @@
-name: Test Android
+name: Test android
+run-name: ${{ github.event.client_payload.pr_title }} (#${{ github.event.client_payload.pr_number }})
 
 on:
-  workflow_dispatch:
-    inputs:
-      ref:
-        type: string
-        description: "The branch, tag or SHA to checkout. (default to main)"
-        default: "main"
-        required: false
+  repository_dispatch:
+    types: [android-push]
 
 # Declare default permissions as readonly.
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref }}
+  cancel-in-progress: true
+
 env:
-  repository: 'voicemeet/voicemeet'
+  repository: 'voicemeet/voicemeet-android'
   main-path: 'main'
-  source-path: 'voicemeet'
+  source-path: 'voicemeet-android'
 
 jobs:
-  get-flutter-version:
-    name: Get flutter version
+  test:
+    name: Unit test, lint and debug build
     runs-on: ubuntu-24.04
-    outputs:
-      flutter_channel: ${{ steps.flutter_version_step.outputs.flutter_channel }}
-      flutter_version: ${{ steps.flutter_version_step.outputs.flutter_version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -35,124 +32,63 @@ jobs:
         with:
           persist-credentials: false
           repository: ${{ env.repository }}
-          token: ${{ secrets.VM_RELEASE_TOKEN }}
-          path: ${{ env.source-path }}
-
-      - name: Set flutter version
-        id: flutter_version_step
-        run: |
-          flutter_channel=$(sed -n -E "s/.*flutter-channel:\ '(.*)'/\1/p" .github/workflows/release.yml|head -n1)
-          flutter_version=$(sed -n -E "s/.*flutter-version:\ '(.*)'/\1/p" .github/workflows/release.yml|head -n1)
-          echo "flutter_channel: $flutter_channel, flutter_version: $flutter_version."
-
-          echo "flutter_channel=$flutter_channel" >> $GITHUB_OUTPUT
-          echo "flutter_version=$flutter_version" >> $GITHUB_OUTPUT
-        working-directory: ${{ env.source-path }}
-
-  apk:
-    name: Create apk
-    runs-on: ubuntu-24.04
-    needs:
-      - get-flutter-version
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          path: ${{ env.main-path }}
-
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          repository: ${{ env.repository }}
-          ref: ${{ github.event.inputs.ref }}
+          ref: ${{ github.event.client_payload.sha }}
           token: ${{ secrets.VM_RELEASE_TOKEN }}
           path: ${{ env.source-path }}
 
       - uses: actions/setup-java@v6
         with:
           java-version: "17.x"
-          distribution: 'temurin'
+          distribution: "temurin"
+          cache: "gradle"
+          cache-dependency-path: ${{ env.source-path }}/gradle/libs.versions.toml
 
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: ${{ needs.get-flutter-version.outputs.flutter_channel }}
-          flutter-version: ${{ needs.get-flutter-version.outputs.flutter_version }}
-
-      - name: Configure .env
-        run: echo "$ENV_KEY" | base64 --decode > .env
-        env:
-          ENV_KEY: ${{ secrets.ENV_STG_BASE64 }}
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
         working-directory: ${{ env.source-path }}
 
-      - name: Flutter doctor -v
-        run: flutter doctor -v
-
-      - name: Install Deps
-        run: flutter pub get
+      - name: Check Gradle wrapper
+        run: ./gradlew --version --no-daemon
         working-directory: ${{ env.source-path }}
 
-      - name: Configure Keystore for Android
+      # Contract codegen/check* tasks are local-only: they require the sibling Flutter source
+      # checkout (../voicemeet), which is not available in CI. Run `make check-codegen` locally.
+      - name: Run unit tests
+        run: ./gradlew test --no-daemon
+        working-directory: ${{ env.source-path }}
+
+      - name: Check Room schema drift
         run: |
-          echo "$PLAY_STORE_UPLOAD_KEY" | base64 --decode > app/upload-keystore.jks
-          echo "storeFile=upload-keystore.jks" >> key.properties
-          echo "keyAlias=$KEYSTORE_KEY_ALIAS" >> key.properties
-          echo "storePassword=$KEYSTORE_STORE_PASSWORD" >> key.properties
-          echo "keyPassword=$KEYSTORE_KEY_PASSWORD" >> key.properties
-        env:
-          PLAY_STORE_UPLOAD_KEY: ${{ secrets.PLAY_STORE_UPLOAD_KEY }}
-          KEYSTORE_KEY_ALIAS: ${{ secrets.KEYSTORE_KEY_ALIAS }}
-          KEYSTORE_KEY_PASSWORD: ${{ secrets.KEYSTORE_KEY_PASSWORD }}
-          KEYSTORE_STORE_PASSWORD: ${{ secrets.KEYSTORE_STORE_PASSWORD }}
-        working-directory: ${{ env.source-path }}/android
-
-      - name: Build Apk
-        run: flutter build apk --no-tree-shake-icons --dart-define-from-file=.env --flavor staging --obfuscate --split-debug-info=./symbols-directory-apk
+          ./gradlew :core-database:kspDebugKotlin --no-daemon
+          if [ -n "$(git status --porcelain -- core-database/schemas)" ]; then
+            echo "::error::Room schema changed. Commit the generated JSON together with its Migration."
+            git status --porcelain -- core-database/schemas
+            git diff -- core-database/schemas
+            exit 1
+          fi
         working-directory: ${{ env.source-path }}
 
-      - name: Set version
-        id: version_step
-        run: |
-          VERSION=$(yq '.version' pubspec.yaml)
-          echo "VERSION: $VERSION."
-
-          VERSION_SHORT=$(echo "$VERSION" | sed -e "s/+.*//")
-          echo "VERSION_SHORT: $VERSION_SHORT."
-
-          BUILD_NUMBER=$(echo "$VERSION" | sed -e "s/.*+//")
-          echo "BUILD_NUMBER: $BUILD_NUMBER."
-
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "version_short=$VERSION_SHORT" >> $GITHUB_OUTPUT
-          echo "build_number=$BUILD_NUMBER" >> $GITHUB_OUTPUT
+      - name: Run Android lint
+        run: ./gradlew lintDebug --no-daemon
         working-directory: ${{ env.source-path }}
 
-      # Package the build.
-      - name: Copy build for Android
-        run: |
-          ls -la
-          echo "VERSION: $VERSION_SHORT.$BUILD_NUMBER"
-          cp *.apk $GITHUB_WORKSPACE/VoiceMeet-"$VERSION_SHORT.$BUILD_NUMBER".apk
-        working-directory: ${{ env.source-path }}/build/app/outputs/apk/staging/release
-        env:
-          VERSION_SHORT: ${{ steps.version_step.outputs.version_short }}
-          BUILD_NUMBER: ${{ steps.version_step.outputs.build_number }}
+      - name: Build debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon
+        working-directory: ${{ env.source-path }}
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: android-apk-artifact
-          path: ./*.apk
-
-      - name: Upload symbols
+      - name: Upload debug APK
         uses: actions/upload-artifact@v7
         with:
-          name: symbols-directory-apk
-          path: ./${{ env.source-path }}/symbols-directory-apk
+          name: voicemeet-debug-apk
+          path: ${{ env.source-path }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
 
-      - name: Clean up
-        if: ${{ always() }}
-        run: |
-          rm -f android/app/upload-keystore.jks
-          rm -f android/key.properties
-          rm -f .env
-        working-directory: ${{ env.source-path }}
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: voicemeet-reports
+          path: |
+            ${{ env.source-path }}/**/build/reports/tests/
+            ${{ env.source-path }}/**/build/reports/lint-results*.html
+          if-no-files-found: ignore

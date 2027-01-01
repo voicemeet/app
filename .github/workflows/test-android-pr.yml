@@ -1,0 +1,94 @@
+name: Test android (PR)
+run-name: ${{ github.event.client_payload.pr_title }} (#${{ github.event.client_payload.pr_number }})
+
+on:
+  repository_dispatch:
+    types: [android-pull_request]
+
+# Declare default permissions as readonly.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  repository: 'voicemeet/voicemeet-android'
+  main-path: 'main'
+  source-path: 'voicemeet-android'
+
+jobs:
+  test:
+    name: Unit test, lint and debug build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: ${{ env.main-path }}
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: ${{ env.repository }}
+          ref: ${{ github.event.client_payload.sha }}
+          token: ${{ secrets.VM_RELEASE_TOKEN }}
+          path: ${{ env.source-path }}
+
+      - uses: actions/setup-java@v6
+        with:
+          java-version: "17.x"
+          distribution: "temurin"
+          cache: "gradle"
+          cache-dependency-path: ${{ env.source-path }}/gradle/libs.versions.toml
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+        working-directory: ${{ env.source-path }}
+
+      - name: Check Gradle wrapper
+        run: ./gradlew --version --no-daemon
+        working-directory: ${{ env.source-path }}
+
+      # Contract codegen/check* tasks are local-only: they require the sibling Flutter source
+      # checkout (../voicemeet), which is not available in CI. Run `make check-codegen` locally.
+      - name: Run unit tests
+        run: ./gradlew test --no-daemon
+        working-directory: ${{ env.source-path }}
+
+      - name: Check Room schema drift
+        run: |
+          ./gradlew :core-database:kspDebugKotlin --no-daemon
+          if [ -n "$(git status --porcelain -- core-database/schemas)" ]; then
+            echo "::error::Room schema changed. Commit the generated JSON together with its Migration."
+            git status --porcelain -- core-database/schemas
+            git diff -- core-database/schemas
+            exit 1
+          fi
+        working-directory: ${{ env.source-path }}
+
+      - name: Run Android lint
+        run: ./gradlew lintDebug --no-daemon
+        working-directory: ${{ env.source-path }}
+
+      - name: Build debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon
+        working-directory: ${{ env.source-path }}
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: voicemeet-debug-apk
+          path: ${{ env.source-path }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: voicemeet-reports
+          path: |
+            ${{ env.source-path }}/**/build/reports/tests/
+            ${{ env.source-path }}/**/build/reports/lint-results*.html
+          if-no-files-found: ignore

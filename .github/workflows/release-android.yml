@@ -1,0 +1,392 @@
+name: Release android app
+run-name: "Release app 分支: ${{ inputs.ref || github.ref_name }}, 环境为: ${{ inputs.env }}, ${{ inputs.latest == false && 'prerelease' || 'latest' }}"
+
+on:
+  # Enable manual run
+  workflow_dispatch:
+    inputs:
+      ref:
+        type: string
+        description: "The branch, tag or SHA to checkout. (default to main)"
+        default: "main"
+        required: false
+      env:
+        type: choice
+        description: "Which environment are you using?"
+        required: true
+        default: "staging"
+        options:
+          - staging
+          - production
+      latest:
+        type: boolean
+        description: "Whether to create the latest version? (default to false)"
+        default: false
+        required: false
+
+# Declare default permissions as readonly.
+permissions:
+  contents: write
+
+env:
+  repository: "voicemeet/voicemeet-android"
+  main-path: "main"
+  source-path: "voicemeet-android"
+
+jobs:
+  create-release:
+    name: Create release
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.sha_step.outputs.sha }}
+      version_short: ${{ steps.version_step.outputs.version_short }}
+      build_number: ${{ steps.version_step.outputs.build_number }}
+      release: ${{ steps.version_step.outputs.release }}
+      tag: ${{ steps.version_step.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: ${{ env.main-path }}
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: ${{ env.repository }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.VM_RELEASE_TOKEN }}
+          path: ${{ env.source-path }}
+
+      - name: Set sha
+        id: sha_step
+        run: |
+          SHA=$(git rev-parse HEAD)
+          echo "SHA: $SHA."
+
+          echo "sha=$SHA" >> $GITHUB_OUTPUT
+        working-directory: ${{ env.main-path }}
+
+      - name: Set sha from source
+        id: sha_source_step
+        run: |
+          sha_source=$(git rev-parse HEAD)
+          echo "sha_source: $sha_source."
+
+          echo "sha_source=$sha_source" >> $GITHUB_OUTPUT
+        working-directory: ${{ env.source-path }}
+
+      - name: Set version
+        id: version_step
+        run: |
+          VERSION_SHORT=$(sed -n -E 's/.*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)
+          if [ -z "$VERSION_SHORT" ]; then
+            echo "::error::Unable to read versionName from app/build.gradle.kts"
+            exit 1
+          fi
+          echo "VERSION_SHORT: $VERSION_SHORT."
+
+          # build number 动态取 workflow 运行序号，避免依赖 app/build.gradle.kts 中手动维护的 versionCode。
+          BUILD_NUMBER=$RUN_NUMBER
+          echo "BUILD_NUMBER: $BUILD_NUMBER."
+
+          echo "version_short=$VERSION_SHORT" >> $GITHUB_OUTPUT
+          echo "build_number=$BUILD_NUMBER" >> $GITHUB_OUTPUT
+          echo "release=$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
+          echo "tag=android-v$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
+          echo "tag_name=Android v$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        working-directory: ${{ env.source-path }}
+
+      - name: Create a release
+        run: |
+          RELEASE_NOTES="Release created by [releases](https://github.com/${{ github.repository }}) workflow run [#${{ github.run_number }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }})<br/><br/>Based on [voicemeet-android](https://github.com/${{ env.repository }}/commit/${{ steps.sha_source_step.outputs.sha_source }})<br/><br/>Please refer to [CHANGELOG.md](https://github.com/${{ env.repository }}/blob/main/CHANGELOG.md) for details."
+          gh release create "$TAG" --draft --latest=false --prerelease=false --target "$SHA" --title "$TAG_NAME" --notes "$RELEASE_NOTES"
+        env:
+          SHA: ${{ steps.sha_step.outputs.sha }}
+          TAG: ${{ steps.version_step.outputs.tag }}
+          TAG_NAME: ${{ steps.version_step.outputs.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ env.main-path }}
+
+  publish:
+    name: Publish
+    runs-on: ubuntu-24.04
+    needs:
+      - create-release
+      - apk
+      - appbundle
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: ${{ env.main-path }}
+
+      - name: Publish a release
+        run: |
+          if [[ "$ENV" == "production" && "$IS_LATEST" == "true" ]]; then
+            gh release edit "$TAG" --latest --draft=false --tag "$TAG" --target "$SHA"
+          else
+            gh release edit "$TAG" --prerelease --draft=false --tag "$TAG" --target "$SHA"
+          fi
+        env:
+          ENV: ${{ inputs.env }}
+          IS_LATEST: ${{ inputs.latest }}
+          SHA: ${{ needs.create-release.outputs.sha }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ env.main-path }}
+
+  apk:
+    name: Create apk
+    runs-on: ubuntu-24.04
+    needs:
+      - create-release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: ${{ env.main-path }}
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: ${{ env.repository }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.VM_RELEASE_TOKEN }}
+          path: ${{ env.source-path }}
+
+      - uses: actions/setup-java@v6
+        with:
+          java-version: "17.x"
+          distribution: "temurin"
+          cache: "gradle"
+          cache-dependency-path: ${{ env.source-path }}/gradle/libs.versions.toml
+
+      - name: Configure Keystore for Android
+        run: |
+          echo "$PLAY_STORE_UPLOAD_KEY" | base64 --decode > app/upload-keystore.jks
+          echo "storeFile=upload-keystore.jks" >> key.properties
+          echo "keyAlias=$KEYSTORE_KEY_ALIAS" >> key.properties
+          echo "keyPassword=$KEYSTORE_KEY_PASSWORD" >> key.properties
+          echo "storePassword=$KEYSTORE_STORE_PASSWORD" >> key.properties
+        env:
+          PLAY_STORE_UPLOAD_KEY: ${{ secrets.PLAY_STORE_UPLOAD_KEY }}
+          KEYSTORE_KEY_ALIAS: ${{ secrets.KEYSTORE_KEY_ALIAS }}
+          KEYSTORE_KEY_PASSWORD: ${{ secrets.KEYSTORE_KEY_PASSWORD }}
+          KEYSTORE_STORE_PASSWORD: ${{ secrets.KEYSTORE_STORE_PASSWORD }}
+        working-directory: ${{ env.source-path }}
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+        working-directory: ${{ env.source-path }}
+
+      - name: Build apk
+        run: |
+          set -euo pipefail
+          # Decode .env into this step's process environment only. Never write decoded
+          # secrets to $GITHUB_ENV: it exposes them to all later steps and bypasses
+          # automatic masking of the base64 secret on the decoded plaintext.
+          ENV_BASE64="$([[ "$ENV" == "staging" ]] && echo "$ENV_STG_BASE64" || echo "$ENV_PROD_BASE64")"
+          ENV_FILE="$RUNNER_TEMP/vm-release.env"
+          echo "$ENV_BASE64" | base64 --decode > "$ENV_FILE"
+          SEEN_SENTRY_ENV=0
+          while IFS='=' read -r key value || [ -n "$key" ]; do
+            case "$key" in
+              ''|'#'*) continue ;;
+              SENTRY_ENVIRONMENT) SEEN_SENTRY_ENV=1 ;;
+            esac
+            case "$key" in
+              API_PREFIX|SENTRY_DSN|SENTRY_ENVIRONMENT|DX_APP_ID|IM_APP_ID)
+                if [ "$key" = "SENTRY_DSN" ] && [ -n "$value" ]; then
+                  echo "::add-mask::$value"
+                fi
+                export "$key=$value" ;;
+            esac
+          done < "$ENV_FILE"
+          if [ "$SEEN_SENTRY_ENV" -eq 0 ]; then
+            export "SENTRY_ENVIRONMENT=$ENV"
+          fi
+          rm -f "$ENV_FILE"
+          ./gradlew :app:assembleRelease --no-daemon -PvmVersionCode="$BUILD_NUMBER"
+        env:
+          ENV: ${{ inputs.env }}
+          ENV_STG_BASE64: ${{ secrets.ENV_STG_BASE64 }}
+          ENV_PROD_BASE64: ${{ secrets.ENV_PROD_BASE64 }}
+          BUILD_NUMBER: ${{ needs.create-release.outputs.build_number }}
+        working-directory: ${{ env.source-path }}
+
+      - name: Copy build for Android
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/${{ env.main-path }}/apk"
+          cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/${{ env.main-path }}/apk/VoiceMeet-$RELEASE.apk"
+        working-directory: ${{ env.source-path }}
+        env:
+          RELEASE: ${{ needs.create-release.outputs.release }}
+
+      - name: Upload assets
+        uses: ./main/.github/actions/oss-upload
+        with:
+          access-key-id: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          access-key-secret: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          endpoint: ${{ vars.OSS_ENDPOINT }}
+          region: ${{ vars.OSS_REGION }}
+          bucket: ${{ secrets.OSS_ANDROID_BUCKET }}
+          source-dir: ./${{ env.main-path }}/apk
+          destination-dir: ./${{ needs.create-release.outputs.release }}/
+
+      - name: Check symbols
+        id: symbols
+        run: |
+          if [ -f app/build/outputs/mapping/release/mapping.txt ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+        working-directory: ${{ env.source-path }}
+
+      - name: Upload symbols
+        if: steps.symbols.outputs.found == 'true'
+        uses: ./main/.github/actions/oss-upload
+        with:
+          access-key-id: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          access-key-secret: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          endpoint: ${{ vars.OSS_ENDPOINT }}
+          region: ${{ vars.OSS_REGION }}
+          bucket: ${{ secrets.OSS_ANDROID_SYMBOLS_BUCKET }}
+          source-dir: ./${{ env.source-path }}/app/build/outputs/mapping/release
+          destination-dir: ./${{ needs.create-release.outputs.release }}/apk
+
+      - name: Clean up
+        if: ${{ always() }}
+        run: |
+          rm -f app/upload-keystore.jks key.properties
+          rm -f "$RUNNER_TEMP/vm-release.env"
+        working-directory: ${{ env.source-path }}
+
+  appbundle:
+    name: Create appbundle
+    runs-on: ubuntu-24.04
+    needs:
+      - create-release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: ${{ env.main-path }}
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: ${{ env.repository }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.VM_RELEASE_TOKEN }}
+          path: ${{ env.source-path }}
+
+      - uses: actions/setup-java@v6
+        with:
+          java-version: "17.x"
+          distribution: "temurin"
+          cache: "gradle"
+          cache-dependency-path: ${{ env.source-path }}/gradle/libs.versions.toml
+
+      - name: Configure Keystore for Android
+        run: |
+          echo "$PLAY_STORE_UPLOAD_KEY" | base64 --decode > app/upload-keystore.jks
+          echo "storeFile=upload-keystore.jks" >> key.properties
+          echo "keyAlias=$KEYSTORE_KEY_ALIAS" >> key.properties
+          echo "keyPassword=$KEYSTORE_KEY_PASSWORD" >> key.properties
+          echo "storePassword=$KEYSTORE_STORE_PASSWORD" >> key.properties
+        env:
+          PLAY_STORE_UPLOAD_KEY: ${{ secrets.PLAY_STORE_UPLOAD_KEY }}
+          KEYSTORE_KEY_ALIAS: ${{ secrets.KEYSTORE_KEY_ALIAS }}
+          KEYSTORE_KEY_PASSWORD: ${{ secrets.KEYSTORE_KEY_PASSWORD }}
+          KEYSTORE_STORE_PASSWORD: ${{ secrets.KEYSTORE_STORE_PASSWORD }}
+        working-directory: ${{ env.source-path }}
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+        working-directory: ${{ env.source-path }}
+
+      - name: Build appbundle
+        run: |
+          set -euo pipefail
+          # Decode .env into this step's process environment only. Never write decoded
+          # secrets to $GITHUB_ENV: it exposes them to all later steps and bypasses
+          # automatic masking of the base64 secret on the decoded plaintext.
+          ENV_BASE64="$([[ "$ENV" == "staging" ]] && echo "$ENV_STG_BASE64" || echo "$ENV_PROD_BASE64")"
+          ENV_FILE="$RUNNER_TEMP/vm-release.env"
+          echo "$ENV_BASE64" | base64 --decode > "$ENV_FILE"
+          SEEN_SENTRY_ENV=0
+          while IFS='=' read -r key value || [ -n "$key" ]; do
+            case "$key" in
+              ''|'#'*) continue ;;
+              SENTRY_ENVIRONMENT) SEEN_SENTRY_ENV=1 ;;
+            esac
+            case "$key" in
+              API_PREFIX|SENTRY_DSN|SENTRY_ENVIRONMENT|DX_APP_ID|IM_APP_ID)
+                if [ "$key" = "SENTRY_DSN" ] && [ -n "$value" ]; then
+                  echo "::add-mask::$value"
+                fi
+                export "$key=$value" ;;
+            esac
+          done < "$ENV_FILE"
+          if [ "$SEEN_SENTRY_ENV" -eq 0 ]; then
+            export "SENTRY_ENVIRONMENT=$ENV"
+          fi
+          rm -f "$ENV_FILE"
+          ./gradlew :app:bundleRelease --no-daemon -PvmVersionCode="$BUILD_NUMBER"
+        env:
+          ENV: ${{ inputs.env }}
+          ENV_STG_BASE64: ${{ secrets.ENV_STG_BASE64 }}
+          ENV_PROD_BASE64: ${{ secrets.ENV_PROD_BASE64 }}
+          BUILD_NUMBER: ${{ needs.create-release.outputs.build_number }}
+        working-directory: ${{ env.source-path }}
+
+      - name: Copy build for Android
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/${{ env.main-path }}/appbundle"
+          cp app/build/outputs/bundle/release/app-release.aab "$GITHUB_WORKSPACE/${{ env.main-path }}/appbundle/VoiceMeet-$RELEASE.aab"
+        working-directory: ${{ env.source-path }}
+        env:
+          RELEASE: ${{ needs.create-release.outputs.release }}
+
+      - name: Upload assets
+        uses: ./main/.github/actions/oss-upload
+        with:
+          access-key-id: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          access-key-secret: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          endpoint: ${{ vars.OSS_ENDPOINT }}
+          region: ${{ vars.OSS_REGION }}
+          bucket: ${{ secrets.OSS_ANDROID_BUCKET }}
+          source-dir: ./${{ env.main-path }}/appbundle
+          destination-dir: ./${{ needs.create-release.outputs.release }}/
+
+      - name: Check symbols
+        id: symbols
+        run: |
+          if [ -f app/build/outputs/mapping/release/mapping.txt ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+        working-directory: ${{ env.source-path }}
+
+      - name: Upload symbols
+        if: steps.symbols.outputs.found == 'true'
+        uses: ./main/.github/actions/oss-upload
+        with:
+          access-key-id: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          access-key-secret: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          endpoint: ${{ vars.OSS_ENDPOINT }}
+          region: ${{ vars.OSS_REGION }}
+          bucket: ${{ secrets.OSS_ANDROID_SYMBOLS_BUCKET }}
+          source-dir: ./${{ env.source-path }}/app/build/outputs/mapping/release
+          destination-dir: ./${{ needs.create-release.outputs.release }}/appbundle
+
+      - name: Clean up
+        if: ${{ always() }}
+        run: |
+          rm -f app/upload-keystore.jks key.properties
+          rm -f "$RUNNER_TEMP/vm-release.env"
+        working-directory: ${{ env.source-path }}
