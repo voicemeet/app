@@ -1,0 +1,102 @@
+name: Test ios (PR)
+run-name: ${{ github.event.client_payload.pr_title }} (#${{ github.event.client_payload.pr_number }})
+
+on:
+  repository_dispatch:
+    types: [ios-pull_request]
+
+# Declare default permissions as readonly.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.client_payload.pr_number }}
+  cancel-in-progress: true
+
+env:
+  repository: 'voicemeet/voicemeet-ios'
+  main-path: 'main'
+  source-path: 'voicemeet-ios'
+
+jobs:
+  test:
+    name: Unit tests, iOS 16 module build and simulator build
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: ${{ env.main-path }}
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: ${{ env.repository }}
+          ref: ${{ github.event.client_payload.sha }}
+          token: ${{ secrets.VM_RELEASE_TOKEN }}
+          path: ${{ env.source-path }}
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+
+      - name: Cache SwiftPM and CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/CocoaPods
+            ${{ env.source-path }}/Modules/.build
+          key: ios-deps-${{ runner.os }}-${{ hashFiles(format('{0}/Podfile.lock', env.source-path), format('{0}/VoiceMeet.xcworkspace/xcshareddata/swiftpm/Package.resolved', env.source-path)) }}
+          restore-keys: |
+            ios-deps-${{ runner.os }}-
+
+      - name: Run Swift package tests
+        run: swift test --package-path Modules --disable-sandbox
+        working-directory: ${{ env.source-path }}
+
+      - name: Verify iOS 16 simulator module build
+        run: swift build --package-path Modules --triple arm64-apple-ios16.0-simulator
+        working-directory: ${{ env.source-path }}
+
+      - name: Install CocoaPods dependencies
+        run: pod install
+        working-directory: ${{ env.source-path }}
+
+      - name: Build simulator
+        env:
+          ENV_STG_BASE64: ${{ secrets.ENV_STG_BASE64 }}
+        run: |
+          set -euo pipefail
+          # Inject runtime config via the bundled .env file instead of
+          # xcodebuild build settings (command-line KEY=VALUE leaks into logs).
+          ENV_FILE="VoiceMeet/Config/Env/.env"
+          trap 'rm -f "$ENV_FILE"' EXIT
+          echo "$ENV_STG_BASE64" | base64 --decode > "$ENV_FILE"
+          if ! grep -q '^SENTRY_ENVIRONMENT=' "$ENV_FILE"; then
+            printf '\nSENTRY_ENVIRONMENT=staging\n' >> "$ENV_FILE"
+          fi
+          while IFS='=' read -r key value || [ -n "$key" ]; do
+            case "$key" in ''|'#'*) continue ;; esac
+            value="${value%$'\r'}"
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done < "$ENV_FILE"
+
+          xcodebuild -workspace VoiceMeet.xcworkspace \
+            -scheme VoiceMeet \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS=NO \
+            ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS=NO \
+            build
+        working-directory: ${{ env.source-path }}
+
+      - name: Upload simulator app
+        uses: actions/upload-artifact@v7
+        with:
+          name: voicemeet-ios-simulator
+          path: ${{ env.source-path }}/build/Build/Products/Debug-iphonesimulator/VoiceMeet.app
+          if-no-files-found: error
+          retention-days: 7
