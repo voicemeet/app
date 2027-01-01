@@ -1,5 +1,5 @@
 name: Test android
-run-name: ${{ github.event.client_payload.pr_title }} (#${{ github.event.client_payload.pr_number }})
+run-name: ${{ github.event.client_payload.commit_message }}
 
 on:
   repository_dispatch:
