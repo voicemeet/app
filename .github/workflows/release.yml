@@ -108,7 +108,7 @@ jobs:
           
           echo "release=$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
           echo "tag=v$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
-          echo "tag_name=App v$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
+          echo "tag_name=Flutter App v$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
         env:
           ENV: ${{ inputs.env }}
           IS_LATEST: ${{ inputs.latest }}

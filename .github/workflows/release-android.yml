@@ -93,7 +93,7 @@ jobs:
           echo "build_number=$BUILD_NUMBER" >> $GITHUB_OUTPUT
           echo "release=$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
           echo "tag=android-v$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
-          echo "tag_name=Android v$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
+          echo "tag_name=Android App v$VERSION_SHORT.$BUILD_NUMBER" >> $GITHUB_OUTPUT
         env:
           RUN_NUMBER: ${{ github.run_number }}
         working-directory: ${{ env.source-path }}
