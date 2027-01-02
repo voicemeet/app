@@ -1,0 +1,172 @@
+name: Test ohos
+run-name: ${{ github.event.client_payload.commit_message }}
+
+on:
+  repository_dispatch:
+    types: [ohos-push]
+
+# Declare default permissions as readonly.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.client_payload.sha }}
+  cancel-in-progress: true
+
+env:
+  repository: 'voicemeet/voicemeet-harmony'
+  main-path: 'main'
+  source-path: 'voicemeet-harmony'
+  HVIGOR_CLI_VERSION: '26.0.1.450'
+
+jobs:
+  test:
+    name: Unit test and debug HAP build
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: ${{ env.main-path }}
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          repository: ${{ env.repository }}
+          ref: ${{ github.event.client_payload.sha }}
+          token: ${{ secrets.VM_RELEASE_TOKEN }}
+          path: ${{ env.source-path }}
+
+      # xcode-27 is macOS, so the Linux libgl1-mesa-dev dependency is not needed.
+      - name: Prepare macOS prerequisites
+        run: |
+          set -euo pipefail
+          for tool in jq gh unzip; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "::error::$tool is required on xcode-27"; exit 1; }
+          done
+          # setup-ohos@v2 calls GNU sha256sum when it needs to download the SDK;
+          # macOS only ships shasum, so provide a compatible shim on PATH.
+          if ! command -v sha256sum >/dev/null 2>&1; then
+            SHIM_DIR="$RUNNER_TEMP/vm-ohos-shims"
+            mkdir -p "$SHIM_DIR"
+            printf '#!/bin/bash\nexec shasum -a 256 "$@"\n' > "$SHIM_DIR/sha256sum"
+            chmod +x "$SHIM_DIR/sha256sum"
+            echo "$SHIM_DIR" >> "$GITHUB_PATH"
+          fi
+
+      - name: Setup HarmonyOS command line tools
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: ${{ env.HVIGOR_CLI_VERSION }}
+          cache: true
+
+      - name: Check toolchain
+        run: |
+          ohpm -v
+          hvigorw -v
+
+      - name: Cache ohpm dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.ohpm
+            ${{ env.source-path }}/**/oh_modules
+          key: ohos-ohpm-${{ runner.os }}-${{ env.HVIGOR_CLI_VERSION }}-${{ hashFiles(format('{0}/**/oh-package-lock.json5', env.source-path), format('{0}/**/oh-package.json5', env.source-path)) }}
+          restore-keys: |
+            ohos-ohpm-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: ohpm install --all
+        working-directory: ${{ env.source-path }}
+
+      # On-device tests (ohosTest) need a device/emulator and are not run on hosted runners.
+      # -p coverage=false disables hvigor's default coverage instrumentation
+      # ('ohos-test-coverage=true'), which recompiles large generated tables
+      # (core_i18n LocaleCatalog) and SDK-dependent modules for zero test cases.
+      # SDK/UIKit HAR modules do not execute UnitTestArkTS at all.
+      - name: Run local unit tests
+        env:
+          ENV_STG_BASE64: ${{ secrets.ENV_STG_BASE64 }}
+        run: |
+          set -euo pipefail
+          # Decode the shared .env bundle into this step's shell environment only
+          # so generate_config.mjs uses the same values as the HAP build.
+          if [ -n "$ENV_STG_BASE64" ]; then
+            ENV_FILE="$RUNNER_TEMP/vm-ohos-test.env"
+            echo "$ENV_STG_BASE64" | base64 --decode > "$ENV_FILE"
+            while IFS='=' read -r key value || [ -n "$key" ]; do
+              case "$key" in ''|'#'*) continue ;; esac
+              value="${value%$'\r'}"
+              case "$key" in
+                SENTRY_DSN|ZEGO_APP_SIGN|APPSFLYER_DEV_KEY|LOGARTE_PASSWORD|LOGARTE_YPCKRSYN)
+                  if [ -n "$value" ]; then echo "::add-mask::$value"; fi ;;
+              esac
+              case "$key" in
+                API_PREFIX|SOCKET_HOST|LOGARTE_PASSWORD|LOGARTE_YPCKRSYN|DX_APP_ID|IM_APP_ID|ZEGO_APP_ID|ZEGO_APP_SIGN|APPSFLYER_DEV_KEY|APPSFLYER_APP_ID|WECHAT_APP_ID|WECHAT_UNIVERSAL_LINK|ALIPAY_APP_ID|ALIPAY_UNIVERSAL_LINK|SENTRY_DSN|SENTRY_ENVIRONMENT|SOURCE|CHANNEL_CODE|LOGIN_CHANNEL_ID)
+                  export "$key=$value" ;;
+              esac
+            done < "$ENV_FILE"
+            rm -f "$ENV_FILE"
+          fi
+
+          hvigorw test --mode module -p module=entry@default -p product=default -p coverage=false --no-daemon
+        working-directory: ${{ env.source-path }}
+
+      - name: Build debug HAP
+        env:
+          ENV_STG_BASE64: ${{ secrets.ENV_STG_BASE64 }}
+        run: |
+          set -euo pipefail
+          # Optional shared .env bundle (same keys as config/config.json). Decode into
+          # this step's shell environment only; never write plaintext to $GITHUB_ENV.
+          if [ -n "$ENV_STG_BASE64" ]; then
+            ENV_FILE="$RUNNER_TEMP/vm-ohos.env"
+            echo "$ENV_STG_BASE64" | base64 --decode > "$ENV_FILE"
+            while IFS='=' read -r key value || [ -n "$key" ]; do
+              case "$key" in ''|'#'*) continue ;; esac
+              value="${value%$'\r'}"
+              case "$key" in
+                SENTRY_DSN|ZEGO_APP_SIGN|APPSFLYER_DEV_KEY|LOGARTE_PASSWORD|LOGARTE_YPCKRSYN)
+                  if [ -n "$value" ]; then echo "::add-mask::$value"; fi ;;
+              esac
+              case "$key" in
+                API_PREFIX|SOCKET_HOST|LOGARTE_PASSWORD|LOGARTE_YPCKRSYN|DX_APP_ID|IM_APP_ID|ZEGO_APP_ID|ZEGO_APP_SIGN|APPSFLYER_DEV_KEY|APPSFLYER_APP_ID|WECHAT_APP_ID|WECHAT_UNIVERSAL_LINK|ALIPAY_APP_ID|ALIPAY_UNIVERSAL_LINK|SENTRY_DSN|SENTRY_ENVIRONMENT|SOURCE|CHANNEL_CODE|LOGIN_CHANNEL_ID)
+                  export "$key=$value" ;;
+              esac
+            done < "$ENV_FILE"
+            rm -f "$ENV_FILE"
+          fi
+
+          # Clean runner: assembleHap statically merges all dependent HAR modules into entry HAP.
+          hvigorw assembleHap --mode module -p module=entry@default -p product=default -p buildMode=debug --no-daemon
+        working-directory: ${{ env.source-path }}
+
+      - name: Sign debug HAP
+        uses: ./main/.github/actions/ohos-sign
+        with:
+          hap-dir: ${{ env.source-path }}/entry/build/default/outputs/default
+          cert-base64: ${{ secrets.OHOS_DEBUG_CERT_BASE64 }}
+          profile-base64: ${{ secrets.OHOS_DEBUG_PROFILE_BASE64 }}
+          p12-base64: ${{ secrets.OHOS_DEBUG_P12_BASE64 }}
+          key-alias: ${{ secrets.OHOS_DEBUG_KEY_ALIAS }}
+          key-password: ${{ secrets.OHOS_DEBUG_KEY_PASSWORD }}
+          store-password: ${{ secrets.OHOS_DEBUG_STORE_PASSWORD }}
+
+      - name: Upload debug HAP
+        uses: actions/upload-artifact@v7
+        with:
+          name: voicemeet-ohos-debug-hap
+          path: ${{ env.source-path }}/entry/build/default/outputs/default/*.hap
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: voicemeet-ohos-test-reports
+          path: |
+            ${{ env.source-path }}/entry/.test/default/outputs/
+            ${{ env.source-path }}/**/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7

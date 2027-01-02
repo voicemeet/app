@@ -1,0 +1,138 @@
+name: Sign HarmonyOS HAP
+description: Sign an unsigned HarmonyOS HAP with hap-sign-tool.jar, verify the signature, and replace the HAP in place.
+inputs:
+  hap-dir:
+    description: Directory containing exactly one unsigned .hap file
+    required: true
+  cert-base64:
+    description: Base64-encoded release/debug certificate (.cer)
+    required: false
+  profile-base64:
+    description: Base64-encoded release/debug provisioning profile (.p7b)
+    required: false
+  p12-base64:
+    description: Base64-encoded keystore (.p12)
+    required: false
+  key-alias:
+    description: Keystore key alias
+    required: false
+  key-password:
+    description: Key password
+    required: false
+  store-password:
+    description: Keystore password
+    required: false
+  required:
+    description: Fail when signing materials are missing ('true' for release builds)
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Sign and verify HAP
+      shell: bash
+      env:
+        HAP_DIR: ${{ inputs.hap-dir }}
+        CERT_BASE64: ${{ inputs.cert-base64 }}
+        PROFILE_BASE64: ${{ inputs.profile-base64 }}
+        P12_BASE64: ${{ inputs.p12-base64 }}
+        KEY_ALIAS: ${{ inputs.key-alias }}
+        KEY_PASSWORD: ${{ inputs.key-password }}
+        STORE_PASSWORD: ${{ inputs.store-password }}
+        SIGNING_REQUIRED: ${{ inputs.required }}
+      run: |
+        set -euo pipefail
+
+        vars=(CERT_BASE64 PROFILE_BASE64 P12_BASE64 KEY_ALIAS KEY_PASSWORD STORE_PASSWORD)
+        missing=()
+        for key in "${vars[@]}"; do
+          if [ -z "${!key}" ]; then
+            missing+=("$key")
+          fi
+        done
+        if [ "${#missing[@]}" -gt 0 ]; then
+          message="Missing HarmonyOS signing inputs: ${missing[*]}"
+          if [ "$SIGNING_REQUIRED" = "true" ]; then
+            echo "::error::$message"
+            exit 1
+          fi
+          echo "::warning::$message Skipping signing; the HAP remains unsigned."
+          exit 0
+        fi
+
+        echo "::add-mask::$KEY_PASSWORD"
+        echo "::add-mask::$STORE_PASSWORD"
+
+        # bash 3.2 on macOS has no mapfile; use POSIX-friendly find | wc -l instead.
+        HAP_COUNT=$(find "$HAP_DIR" -maxdepth 1 -type f -name '*.hap' | wc -l | tr -d ' ')
+        if [ "$HAP_COUNT" -ne 1 ]; then
+          echo "::error::Expected exactly 1 HAP in $HAP_DIR, found $HAP_COUNT"
+          exit 1
+        fi
+        UNSIGNED=$(find "$HAP_DIR" -maxdepth 1 -type f -name '*.hap' -print -quit)
+
+        # hap-sign-tool.jar ships with the HarmonyOS command-line tools SDK.
+        # setup-ohos@v2 installs it under ~/ohos-sdk/command-line-tools/...
+        PREFERRED_TOOL="$HOME/ohos-sdk/command-line-tools/sdk/default/openharmony/toolchains/lib/hap-sign-tool.jar"
+        LEGACY_TOOL="$HOME/command-line-tools/sdk/default/openharmony/toolchains/lib/hap-sign-tool.jar"
+        if [ -f "$PREFERRED_TOOL" ]; then
+          SIGN_TOOL="$PREFERRED_TOOL"
+        elif [ -f "$LEGACY_TOOL" ]; then
+          SIGN_TOOL="$LEGACY_TOOL"
+        else
+          SIGN_TOOL=$(find "$HOME" /opt "$RUNNER_TEMP" -type f -name 'hap-sign-tool.jar' 2>/dev/null | head -n 1 || true)
+        fi
+        if [ -z "$SIGN_TOOL" ] || [ ! -f "$SIGN_TOOL" ]; then
+          echo "::error::hap-sign-tool.jar not found; ensure the HarmonyOS command-line tools are installed."
+          exit 1
+        fi
+
+        SIGN_DIR=$(mktemp -d)
+        trap 'rm -rf "$SIGN_DIR"' EXIT
+        chmod 700 "$SIGN_DIR"
+
+        CERT="$SIGN_DIR/cert.cer"
+        PROFILE="$SIGN_DIR/profile.p7b"
+        P12="$SIGN_DIR/keystore.p12"
+        printf '%s' "$CERT_BASE64" | base64 --decode > "$CERT"
+        printf '%s' "$PROFILE_BASE64" | base64 --decode > "$PROFILE"
+        printf '%s' "$P12_BASE64" | base64 --decode > "$P12"
+        chmod 600 "$CERT" "$PROFILE" "$P12"
+
+        # hap-sign-tool.jar prints verbose INFO lines (digest, permissions,
+        # certificate chain, etc.). Capture them to a temp log and only show
+        # the tail when the command fails, keeping CI logs clean.
+        run_quiet() {
+          local label="$1"
+          shift
+          local log="$SIGN_DIR/${label}.log"
+          if ! "$@" > "$log" 2>&1; then
+            echo "::error::HarmonyOS HAP $label failed; last log lines:"
+            tail -n 40 "$log" || true
+            return 1
+          fi
+        }
+
+        SIGNED="$SIGN_DIR/signed.hap"
+        run_quiet "sign-app" java -jar "$SIGN_TOOL" sign-app \
+          -mode localSign \
+          -keyAlias "$KEY_ALIAS" \
+          -signAlg "SHA256withECDSA" \
+          -appCertFile "$CERT" \
+          -profileFile "$PROFILE" \
+          -keystoreFile "$P12" \
+          -inFile "$UNSIGNED" \
+          -outFile "$SIGNED" \
+          -keyPwd "$KEY_PASSWORD" \
+          -keystorePwd "$STORE_PASSWORD" || exit 1
+
+        run_quiet "verify-app" java -jar "$SIGN_TOOL" verify-app \
+          -inFile "$SIGNED" \
+          -outCertChain "$SIGN_DIR/chain.cer" \
+          -outProfile "$SIGN_DIR/verified.p7b" || exit 1
+
+        test -s "$SIGN_DIR/chain.cer"
+        test -s "$SIGN_DIR/verified.p7b"
+
+        mv -f "$SIGNED" "$UNSIGNED"
+        echo "Signed and verified HAP: $UNSIGNED"
