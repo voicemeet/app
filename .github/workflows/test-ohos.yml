@@ -66,7 +66,7 @@ jobs:
           hvigorw -v
 
       - name: Cache ohpm dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.ohpm

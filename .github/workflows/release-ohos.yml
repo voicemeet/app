@@ -121,7 +121,7 @@ jobs:
           hvigorw -v
 
       - name: Cache ohpm dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.ohpm
@@ -223,14 +223,6 @@ jobs:
         working-directory: ${{ env.source-path }}
         env:
           RELEASE: ${{ steps.version_step.outputs.release }}
-
-      - name: Upload GitHub artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: voicemeet-ohos-release-hap
-          path: ${{ env.main-path }}/hap/VoiceMeet-${{ steps.version_step.outputs.release }}.hap
-          if-no-files-found: error
-          retention-days: 30
 
       - name: Upload assets
         uses: ./main/.github/actions/oss-upload
