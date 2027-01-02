@@ -34,15 +34,9 @@ env:
   source-path: 'voicemeet-ios'
 
 jobs:
-  create-release:
-    name: Create release
-    runs-on: ubuntu-24.04
-    outputs:
-      sha: ${{ steps.sha_step.outputs.sha }}
-      version_short: ${{ steps.version_step.outputs.version_short }}
-      build_number: ${{ steps.version_step.outputs.build_number }}
-      release: ${{ steps.version_step.outputs.release }}
-      tag: ${{ steps.version_step.outputs.tag }}
+  release:
+    name: Release
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v7
         with:
@@ -98,63 +92,6 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
         working-directory: ${{ env.source-path }}
 
-      - name: Create a release
-        run: |
-          RELEASE_NOTES="Release created by [releases](https://github.com/${{ github.repository }}) workflow run [#${{ github.run_number }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }})<br/><br/>Based on [voicemeet-ios](https://github.com/${{ env.repository }}/commit/${{ steps.sha_source_step.outputs.sha_source }})<br/><br/>Please refer to [CHANGELOG.md](https://github.com/${{ env.repository }}/blob/main/CHANGELOG.md) for details."
-          gh release create "$TAG" --draft --latest=false --prerelease=false --target "$SHA" --title "$TAG_NAME" --notes "$RELEASE_NOTES"
-        env:
-          SHA: ${{ steps.sha_step.outputs.sha }}
-          TAG: ${{ steps.version_step.outputs.tag }}
-          TAG_NAME: ${{ steps.version_step.outputs.tag_name }}
-          GH_TOKEN: ${{ github.token }}
-        working-directory: ${{ env.main-path }}
-
-  publish:
-    name: Publish
-    runs-on: ubuntu-24.04
-    needs:
-      - create-release
-      - ipa
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          path: ${{ env.main-path }}
-
-      - name: Publish a release
-        run: |
-          if [[ "$ENV" == "production" && "$IS_LATEST" == "true" ]]; then
-            gh release edit "$TAG" --latest --draft=false --tag "$TAG" --target "$SHA"
-          else
-            gh release edit "$TAG" --prerelease --draft=false --tag "$TAG" --target "$SHA"
-          fi
-        env:
-          ENV: ${{ inputs.env }}
-          IS_LATEST: ${{ inputs.latest }}
-          SHA: ${{ needs.create-release.outputs.sha }}
-          TAG: ${{ needs.create-release.outputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        working-directory: ${{ env.main-path }}
-
-  ipa:
-    name: Create ipa
-    runs-on: xcode-27
-    needs:
-      - create-release
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          path: ${{ env.main-path }}
-
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          repository: ${{ env.repository }}
-          ref: ${{ inputs.ref }}
-          token: ${{ secrets.VM_RELEASE_TOKEN }}
-          path: ${{ env.source-path }}
-
       - name: Install CocoaPods dependencies
         run: pod install
         working-directory: ${{ env.source-path }}
@@ -200,8 +137,8 @@ jobs:
           ENV: ${{ inputs.env }}
           ENV_STG_BASE64: ${{ secrets.ENV_STG_BASE64 }}
           ENV_PROD_BASE64: ${{ secrets.ENV_PROD_BASE64 }}
-          VERSION_SHORT: ${{ needs.create-release.outputs.version_short }}
-          BUILD_NUMBER: ${{ needs.create-release.outputs.build_number }}
+          VERSION_SHORT: ${{ steps.version_step.outputs.version_short }}
+          BUILD_NUMBER: ${{ steps.version_step.outputs.build_number }}
         run: |
           set -euo pipefail
           # Signing identity / teamID / provisioning profile are set per
@@ -297,7 +234,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/${{ env.main-path }}/dsym"
           (cd "$RUNNER_TEMP/VoiceMeet.xcarchive" && zip -r -q "$GITHUB_WORKSPACE/${{ env.main-path }}/dsym/VoiceMeet-$RELEASE.dSYM.zip" dSYMs)
         env:
-          RELEASE: ${{ needs.create-release.outputs.release }}
+          RELEASE: ${{ steps.version_step.outputs.release }}
 
       - name: Upload assets
         uses: ./main/.github/actions/oss-upload
@@ -308,7 +245,7 @@ jobs:
           region: ${{ vars.OSS_REGION }}
           bucket: ${{ secrets.OSS_IOS_BUCKET }}
           source-dir: ./${{ env.main-path }}/ipa
-          destination-dir: ./${{ needs.create-release.outputs.release }}/
+          destination-dir: ./${{ steps.version_step.outputs.release }}/
 
       - name: Upload symbols
         uses: ./main/.github/actions/oss-upload
@@ -319,7 +256,35 @@ jobs:
           region: ${{ vars.OSS_REGION }}
           bucket: ${{ secrets.OSS_IOS_SYMBOLS_BUCKET }}
           source-dir: ./${{ env.main-path }}/dsym
-          destination-dir: ./${{ needs.create-release.outputs.release }}/ipa
+          destination-dir: ./${{ steps.version_step.outputs.release }}/ipa
+
+      # Create the release only after the ipa and dSYMs are uploaded, so a
+      # build/upload failure never leaves a draft release behind.
+      - name: Create a release
+        run: |
+          RELEASE_NOTES="Release created by [releases](https://github.com/${{ github.repository }}) workflow run [#${{ github.run_number }}](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }})<br/><br/>Based on [voicemeet-ios](https://github.com/${{ env.repository }}/commit/${{ steps.sha_source_step.outputs.sha_source }})<br/><br/>Please refer to [CHANGELOG.md](https://github.com/${{ env.repository }}/blob/main/CHANGELOG.md) for details."
+          gh release create "$TAG" --draft --latest=false --prerelease=false --target "$SHA" --title "$TAG_NAME" --notes "$RELEASE_NOTES"
+        env:
+          SHA: ${{ steps.sha_step.outputs.sha }}
+          TAG: ${{ steps.version_step.outputs.tag }}
+          TAG_NAME: ${{ steps.version_step.outputs.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ env.main-path }}
+
+      - name: Publish a release
+        run: |
+          if [[ "$ENV" == "production" && "$IS_LATEST" == "true" ]]; then
+            gh release edit "$TAG" --latest --draft=false --tag "$TAG" --target "$SHA"
+          else
+            gh release edit "$TAG" --prerelease --draft=false --tag "$TAG" --target "$SHA"
+          fi
+        env:
+          ENV: ${{ inputs.env }}
+          IS_LATEST: ${{ inputs.latest }}
+          SHA: ${{ steps.sha_step.outputs.sha }}
+          TAG: ${{ steps.version_step.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ env.main-path }}
 
       - name: Clean up
         if: ${{ always() }}
